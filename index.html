@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DK2 Electricity Prices</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2128; --muted:#6b7280; --bar:#7aa7e0; --now:#e8590c; --low:#2f9e6b; --high:#d64545; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151a; --card:#1b2027; --text:#e6e8eb; --muted:#8b95a3; --bar:#4a78b5; }
+  }
+  body { margin:0; font:16px/1.4 system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:24px 16px; }
+  h1 { font-size:1.3rem; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:.9rem; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .stats { display:flex; flex-wrap:wrap; gap:16px; }
+  .stat { flex:1 1 140px; }
+  .stat .label { color:var(--muted); font-size:.8rem; }
+  .stat .value { font-size:1.6rem; font-weight:600; }
+  .stat .unit { font-size:.8rem; color:var(--muted); }
+  .controls { display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
+  select { font:inherit; padding:6px 12px; border-radius:8px; border:1px solid var(--muted); background:var(--card); color:var(--text); cursor:pointer; }
+  .daytitle { display:flex; justify-content:space-between; align-items:baseline; margin:0 0 8px; }
+  .daytitle h2 { font-size:1rem; margin:0; }
+  .daytitle span { color:var(--muted); font-size:.85rem; }
+  .chart { display:flex; align-items:flex-end; gap:2px; height:200px; border-bottom:1px solid var(--muted); }
+  .col { flex:1; background:var(--bar); border-radius:3px 3px 0 0; min-height:2px; position:relative; }
+  .col.now { background:var(--now); }
+  .col.min { background:var(--low); }
+  .col.max { background:var(--high); }
+  .col:hover::after { content:attr(data-tip); position:absolute; bottom:100%; left:50%; transform:translateX(-50%); background:#000; color:#fff; padding:3px 6px; border-radius:4px; font-size:.75rem; white-space:nowrap; z-index:2; }
+  .axis { display:flex; gap:2px; font-size:.7rem; color:var(--muted); margin-top:4px; }
+  .axis span { flex:1; text-align:center; white-space:nowrap; }
+  .empty { color:var(--muted); padding:40px 0; text-align:center; }
+  #msg { color:var(--muted); }
+  .err { color:var(--high); }
+  footer { color:var(--muted); font-size:.8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Electricity prices – Denmark East (DK2)</h1>
+  <div class="sub">East of the Great Belt: Zealand, Copenhagen, Lolland-Falster, Bornholm. Day-ahead prices from Nord Pool.</div>
+
+  <div class="card stats">
+    <div class="stat"><div class="label">Now</div><div class="value" id="now">–</div><div class="unit" id="nowTime"></div></div>
+    <div class="stat"><div class="label">Lowest</div><div class="value" id="min">–</div><div class="unit" id="minTime"></div></div>
+    <div class="stat"><div class="label">Highest</div><div class="value" id="max">–</div><div class="unit" id="maxTime"></div></div>
+    <div class="stat"><div class="label">Average</div><div class="value" id="avg">–</div><div class="unit">today + tomorrow</div></div>
+  </div>
+
+  <div class="card">
+    <div class="controls">
+      <select id="unit">
+        <option value="dkk">DKK / kWh</option>
+        <option value="ore">øre / kWh</option>
+        <option value="mwh">DKK / MWh</option>
+      </select>
+      <span id="msg">Loading…</span>
+    </div>
+    <div id="days"></div>
+  </div>
+
+  <footer>Source: Nord Pool day-ahead auction, collected by a scheduled GitHub Action. Spot price only – excludes grid tariffs, taxes, VAT and supplier margin. Hourly bars are averages of the underlying 15-minute prices. Both days share the same scale. Tomorrow's prices are usually published around 13:00 and appear here within about 30 minutes after that.</footer>
+</main>
+
+<script>
+// Static file written by the GitHub Action (relative path, so it works under /repo-name/ too).
+const DATA_URL = "data/prices.json";
+let rows = [];        // {start: Date, end: Date, dkk: DKK/MWh}
+
+const $ = id => document.getElementById(id);
+const tz = "Europe/Copenhagen";
+const dkDate = d => new Intl.DateTimeFormat("sv-SE", {timeZone: tz}).format(d); // YYYY-MM-DD
+const dkHour = d => +new Intl.DateTimeFormat("en-GB", {timeZone: tz, hour:"2-digit", hour12:false}).format(d) % 24;
+const dayLabel = d => new Intl.DateTimeFormat("en-GB", {timeZone: tz, weekday:"long", day:"numeric", month:"long"}).format(d);
+
+function fmt(v) {
+  const u = $("unit").value;
+  if (u === "dkk") return (v.dkk / 1000).toFixed(2);
+  if (u === "ore") return (v.dkk / 10).toFixed(0);
+  return v.dkk.toFixed(0);
+}
+function unitLabel() { return {dkk:"DKK/kWh", ore:"øre/kWh", mwh:"DKK/MWh"}[$("unit").value]; }
+function num(v) { return +fmt(v); }
+
+async function load() {
+  try {
+    const r = await fetch(DATA_URL + "?t=" + Math.floor(Date.now() / 60000), {cache: "no-cache"});
+    if (!r.ok) throw new Error("HTTP " + r.status + " for " + DATA_URL);
+    const j = await r.json();
+    rows = (j.rows || []).map(x => ({start: new Date(x.start), end: new Date(x.end), dkk: x.dkk}))
+                         .sort((a, b) => a.start - b.start);
+    if (!rows.length) throw new Error("No prices yet – run the “Update prices” workflow once from the Actions tab.");
+    $("msg").textContent = "Loaded " + new Date().toLocaleTimeString("da-DK", {hour:"2-digit", minute:"2-digit"});
+    render();
+  } catch (e) {
+    $("msg").innerHTML = '<span class="err">Could not load prices: ' + e.message + '</span>';
+  }
+}
+
+function hourly(dateStr) {
+  const byHour = {};
+  rows.filter(r => dkDate(r.start) === dateStr).forEach(r => {
+    const h = dkHour(r.start);
+    (byHour[h] = byHour[h] || []).push(r);
+  });
+  return Object.keys(byHour).map(Number).sort((a,b) => a-b).map(h => {
+    const a = byHour[h];
+    return { hour: h, start: a[0].start, dkk: a.reduce((s,x) => s + x.dkk, 0) / a.length };
+  });
+}
+
+const hh = h => String(h).padStart(2,"0") + ":00";
+
+function render() {
+  const u = unitLabel();
+  const now = new Date();
+  const todayStr = dkDate(now);
+  const days = [0, 1].map(i => {
+    const d = new Date(Date.now() + i * 864e5);
+    return {date: d, str: dkDate(d), data: hourly(dkDate(d))};
+  });
+
+  // shared scale + stats across both days
+  const all = days.flatMap(d => d.data.map(x => ({day: d, x, v: num(x)})));
+  const container = $("days");
+  container.innerHTML = "";
+  if (!all.length) {
+    container.innerHTML = '<div class="empty">No data for today or tomorrow – the stored prices are out of date.</div>';
+    return;
+  }
+  const min = Math.min(...all.map(a => a.v)), max = Math.max(...all.map(a => a.v));
+  const lo = Math.min(0, min), span = (max - lo) || 1;
+  const minA = all.find(a => a.v === min), maxA = all.find(a => a.v === max);
+  const nowHour = dkHour(now);
+
+  days.forEach((day, i) => {
+    const wrap = document.createElement("div");
+    wrap.style.marginBottom = i === 0 ? "24px" : "0";
+    const dayAvg = day.data.length ? (day.data.reduce((s,x) => s + num(x), 0) / day.data.length).toFixed(2) : null;
+    wrap.innerHTML = '<div class="daytitle"><h2>' + (i === 0 ? "Today" : "Tomorrow") + " – " + dayLabel(day.date) + "</h2><span>" +
+      (dayAvg ? "avg " + dayAvg + " " + u : "") + "</span></div>";
+    if (!day.data.length) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "Not published yet – usually available around 13:00.";
+      wrap.appendChild(e);
+    } else {
+      const chart = document.createElement("div"); chart.className = "chart";
+      const axis = document.createElement("div"); axis.className = "axis";
+      day.data.forEach(d => {
+        const v = num(d);
+        const c = document.createElement("div");
+        const isNow = day.str === todayStr && d.hour === nowHour;
+        c.className = "col" + (isNow ? " now" : v === min ? " min" : v === max ? " max" : "");
+        c.style.height = Math.max(1, ((v - lo) / span) * 100) + "%";
+        c.dataset.tip = hh(d.hour) + " – " + v + " " + u;
+        chart.appendChild(c);
+        const s = document.createElement("span");
+        s.textContent = d.hour % 3 === 0 ? String(d.hour).padStart(2,"0") : "";
+        axis.appendChild(s);
+      });
+      wrap.appendChild(chart);
+      wrap.appendChild(axis);
+    }
+    container.appendChild(wrap);
+  });
+
+  $("min").textContent = min; $("minTime").textContent = u + " – " + (minA.day.str === todayStr ? "today" : "tomorrow") + " " + hh(minA.x.hour);
+  $("max").textContent = max; $("maxTime").textContent = u + " – " + (maxA.day.str === todayStr ? "today" : "tomorrow") + " " + hh(maxA.x.hour);
+  $("avg").textContent = (all.reduce((a,b) => a + b.v, 0) / all.length).toFixed(2);
+
+  // current price: the delivery period we are in right now
+  const cur = rows.filter(r => r.start <= now && r.end > now).pop();
+  if (cur) { $("now").textContent = fmt(cur); $("nowTime").textContent = u + " (current period)"; }
+  else { $("now").textContent = "–"; $("nowTime").textContent = ""; }
+}
+
+$("unit").onchange = render;
+
+load();
+setInterval(load, 15 * 60 * 1000);   // re-reads the static file; no external API involved
+</script>
+</body>
+</html>
