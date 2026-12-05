@@ -20,6 +20,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
+          ref: main
           node-version: 22
 
       - name: Fetch prices from Nord Pool
